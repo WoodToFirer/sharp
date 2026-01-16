@@ -12,9 +12,20 @@ def run_slw(sharp_model, original_model, loader):
     """
     print(f"--- Starting Stage 1: SLW (Layer-wise Alignment) ---")
 
+    # [修复 1] 动态获取当前模型的 target layers
+    model_conf = Config.get_current_model_config()
+    target_layers = model_conf.get('sharp_target_layers', [])
+
+    if not target_layers:
+        print("[Warning] No target layers found for SHARP mode. Skipping SLW.")
+        return
+
     # 准备工作
     sharp_model.train()
     original_model.eval()
+
+    # 确保原始模型在正确的设备上
+    original_model.to(Config.DEVICE)
 
     # 我们只训练 Adapter
     optimizer = torch.optim.Adam(sharp_model.adapters.parameters(), lr=Config.LR_SLW)
@@ -25,18 +36,32 @@ def run_slw(sharp_model, original_model, loader):
 
     def get_activation(name):
         def hook(model, input, output):
+            # output可能是tuple，ViT block输出通常是Tensor
+            if isinstance(output, tuple):
+                output = output[0]
             orig_feats[name] = output.detach()  # 必须 detach，不需要原始模型的梯度
 
         return hook
 
     # 为原始模型的每一层注册 Hook
     hooks = []
-    # 假设 original_model 也是 timm ViT，结构需要一致
-    orig_blocks = getattr(original_model, 'blocks', None)
-    if not orig_blocks:
-        orig_blocks = getattr(original_model.timm_model, 'blocks')
 
-    for layer_idx in Config.TARGET_LAYERS:
+    # [修复 2] 增强对不同 ViT 实现的兼容性 (timm vs transformers)
+    if hasattr(original_model, 'blocks'):
+        orig_blocks = original_model.blocks
+    elif hasattr(original_model, 'layers'):
+        orig_blocks = original_model.layers
+    elif hasattr(original_model, 'timm_model'):
+        if hasattr(original_model.timm_model, 'blocks'):
+            orig_blocks = original_model.timm_model.blocks
+        else:
+            orig_blocks = list(original_model.timm_model.children())[0]
+    else:
+        # Fallback for some HuggingFace structures
+        orig_blocks = original_model.vit.encoder.layer
+
+    # [修复 3] 使用动态的 target_layers 注册 Hook
+    for layer_idx in target_layers:
         # 注册 Hook 到对应的 Block
         h = orig_blocks[layer_idx].register_forward_hook(get_activation(layer_idx))
         hooks.append(h)
@@ -62,7 +87,10 @@ def run_slw(sharp_model, original_model, loader):
 
             # 3. 计算中间层 Loss
             layer_loss = 0
-            for idx in Config.TARGET_LAYERS:
+            for idx in target_layers:
+                if idx not in orig_feats or idx not in sharp_model.intermediate_outputs:
+                    continue
+
                 # 原始层的输出 (Ground Truth)
                 y_true = orig_feats[idx]
                 # SHARP Adapter 的输出 (Prediction)

@@ -61,7 +61,7 @@ def get_dataloaders():
         train_dataset,
         batch_size=Config.BATCH_SIZE,
         shuffle=True,
-        num_workers=32,
+        num_workers=16,
         pin_memory=True,
         prefetch_factor=4,
         persistent_workers=True  # 保持 worker 进程，减少 Epoch 切换开销
@@ -71,7 +71,7 @@ def get_dataloaders():
         slw_dataset,
         batch_size=Config.BATCH_SIZE,
         shuffle=True,
-        num_workers=32,
+        num_workers=16,
         pin_memory=True
     )
 
@@ -79,7 +79,7 @@ def get_dataloaders():
         test_dataset,
         batch_size=Config.BATCH_SIZE,
         shuffle=False,
-        num_workers=16
+        num_workers=8
     )
 
     return slw_loader, train_loader, test_loader
