@@ -1,0 +1,5 @@
+.idea/
+checkpoints/
+weights/
+outputs/
+image_after_classification/
