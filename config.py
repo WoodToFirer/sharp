@@ -13,27 +13,32 @@ class Config:
 
     # --- 实验控制 ---
     # 可选: "BASELINE", "FFN", "LORA", "ADALORA", "SHARP_LORA", "SHARP_ADALORA"
-    EXP_MODE = "SHARP_ADALORA"
+    EXP_MODE = "SHARP_LORA"
 
     # --- 模型配置 (Model Zoo) ---
-    # 在这里定义不同模型的参数，支持自动切换
     MODEL_ZOO = {
         "dinov3_vitb16": {
-            "path": "./weights/dinov3_vitb16",  # 本地路径
+            "path": "./weights/dinov3_vitb16",
             "embed_dim": 768,
             "depth": 12,
-            # SHARP 模式下的剪枝策略 (保留层, 目标层)
-            "sharp_ref_layers": [0, 2, 4, 6, 8, 10],
-            "sharp_target_layers": [1, 3, 5, 7, 9, 11]
+            "sharp_ref_layers": list(range(0, 12, 2)),  # 偶数层保留
+            "sharp_target_layers": list(range(1, 12, 2))  # 奇数层替换
         },
         "dinov3_vitl14": {
             "path": "./weights/dinov3_vitl14",
             "embed_dim": 1024,
             "depth": 24,
-            # Large 模型有 24 层，SHARP 策略需相应调整
             "sharp_ref_layers": list(range(0, 24, 2)),  # 偶数层保留
             "sharp_target_layers": list(range(1, 24, 2))  # 奇数层替换
+        },
+        "dinov3-vit7b16": {
+            "path": "./weights/dinov3-vit7b16",
+            "embed_dim": 768,
+            "depth": 12,
+            "sharp_ref_layers": list(range(0, 12, 2)),  # 偶数层保留
+            "sharp_target_layers": list(range(1, 12, 2))  # 奇数层替换
         }
+
     }
 
     # 当前使用的模型名称
@@ -82,4 +87,4 @@ class Config:
     BATCH_SIZE = 128
 
     LR_SLW = 1e-3
-    LR_SFT = 5e-5  # 基础微调学习率
+    LR_SFT = 2e-4  # 基础微调学习率
