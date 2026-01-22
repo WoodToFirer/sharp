@@ -6,9 +6,8 @@ from config import Config
 from main import main
 
 # 定义你想要运行的所有模式
-# 注意：顺序可以根据需要调整，建议先跑简单的，再跑复杂的
 MODES_TO_RUN = [
-    # "BASELINE",
+    "BASELINE",
     "LORA",
     "ADALORA",
     "SHARP_LORA",
@@ -48,7 +47,6 @@ def run_pipeline():
             clean_memory()
 
             # 3. 运行主程序
-            # 注意：main() 里面已经包含了保存逻辑，不需要额外处理
             main()
 
             success_modes.append(mode)

@@ -3,3 +3,5 @@ checkpoints/
 weights/
 outputs/
 image_after_classification/
+prompt/
+run_sharp.sh

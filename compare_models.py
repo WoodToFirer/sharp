@@ -28,7 +28,10 @@ MODES = ["BASELINE", "LORA", "ADALORA", "SHARP_LORA", "SHARP_ADALORA", "FFN"]
 
 
 def calculate_flops_and_params(model, mode):
-    """精确计算 FLOPs 和 有效参数量 (环境隔离版)"""
+    """
+    精确计算 FLOPs 和 有效参数量
+    由于 model_lib 已经实现了硬剪枝(Hard Pruning)，这里直接统计存在参数即可。
+    """
     model.eval()
     device = next(model.parameters()).device
     dummy_input = torch.randn(1, 3, Config.IMG_SIZE, Config.IMG_SIZE).to(device)
@@ -41,29 +44,8 @@ def calculate_flops_and_params(model, mode):
         print(f"[Warning] FLOPs calculation failed for {mode}: {e}")
         gflops = 0.0
 
-    # 2. 计算参数量 (排除 SHARP 模式下跳过的层)
-    total_params = 0
-    skipped_layers = []
-
-    if "SHARP" in mode:
-        model_conf = Config.get_current_model_config()
-        skipped_layers = model_conf.get('sharp_target_layers', [])
-
-    for name, param in model.named_parameters():
-        is_skipped = False
-        if "SHARP" in mode:
-            # 检查参数名是否包含 blocks.X
-            parts = name.split('.')
-            for part in parts:
-                if part.isdigit():
-                    layer_idx = int(part)
-                    if f"blocks.{layer_idx}" in name or f"layers.{layer_idx}" in name:
-                        if layer_idx in skipped_layers:
-                            is_skipped = True
-                    break
-
-        if not is_skipped:
-            total_params += param.numel()
+    # 2. 计算参数量 (直接统计所有注册参数)
+    total_params = sum(p.numel() for p in model.parameters())
 
     return gflops, total_params / 1e6
 
@@ -112,7 +94,7 @@ def main():
     Config.DEVICE = f"cuda:{target_gpu_index}" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {Config.DEVICE}")
 
-    # 1. 确定保存路径 (修改为: outputs/model_name/)
+    # 1. 确定保存路径
     output_dir = os.path.join(Config.BASE_PLOT_DIR, Config.MODEL_NAME)
     os.makedirs(output_dir, exist_ok=True)
     print(f"Results will be saved to: {output_dir}")
@@ -121,6 +103,8 @@ def main():
 
     print(f"Loading Base: {Config.MODEL_NAME}")
     conf = Config.get_current_model_config()
+
+    # 每次循环都从原始模型开始，确保环境隔离
     base_model = AutoModel.from_pretrained(conf['path'], local_files_only=True, trust_remote_code=True)
 
     results = []
@@ -129,11 +113,15 @@ def main():
         print(f"\n--- Evaluating {mode} ---")
         Config.EXP_MODE = mode
 
+        # 创建模型 (如果模式是 SHARP，这里会自动执行硬剪枝)
         model = SHARPViT(copy.deepcopy(base_model))
-
-        # 修正路径读取逻辑
-        ckpt_path = os.path.join(Config.BASE_SAVE_DIR, Config.MODEL_NAME, mode.lower(), f"{mode.lower()}_final.pth")
-
+        save_dir = os.path.join(Config.BASE_SAVE_DIR, Config.MODEL_NAME, mode.lower())
+        # 读取权重
+        ckpt_path = os.path.join(save_dir, f"{mode.lower()}_best.pth")
+        if not os.path.exists(ckpt_path):
+            # 找不到 best 就找 final
+            print(f"[Info] {mode}_best.pth not found, trying final...")
+            ckpt_path = os.path.join(save_dir, f"{mode.lower()}_final.pth")
         if os.path.exists(ckpt_path):
             print(f"Loading weights from {ckpt_path}")
             state_dict = torch.load(ckpt_path, map_location="cpu")
@@ -144,14 +132,19 @@ def main():
         model.to(Config.DEVICE)
         model.eval()
 
-        # --- 计算 FLOPs (隔离环境) ---
         print("  -> Calculating FLOPs & Params...")
-        model_profiling = copy.deepcopy(model)
-        gflops, params = calculate_flops_and_params(model_profiling, mode)
-        del model_profiling
-        if torch.cuda.is_available(): torch.cuda.empty_cache()
 
-        # --- 推理 ---
+        # 1. 深拷贝一个临时模型用于 profiling
+        model_profiling = copy.deepcopy(model)
+
+        # 2. 计算
+        gflops, params = calculate_flops_and_params(model_profiling, mode)
+
+        # 3. 立即销毁副本并清理显存
+        del model_profiling
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         print("  -> Running Inference...")
         y_true, y_pred = [], []
         with torch.no_grad():
@@ -173,7 +166,7 @@ def main():
             "GFLOPs": gflops,
             "Params (M)": params
         })
-        print(f"  -> Acc: {acc:.4f}, GFLOPs: {gflops:.2f}")
+        print(f"  -> Acc: {acc:.4f}, Params: {params:.2f} M")
 
     # 保存 Excel
     df = pd.DataFrame(results)

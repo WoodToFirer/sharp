@@ -1,5 +1,6 @@
 # Table of Contents
 - C:\Users\26386\Desktop\sharp_\.gitignore
+- C:\Users\26386\Desktop\sharp_\clean_checkpoints.py
 - C:\Users\26386\Desktop\sharp_\compare_models.py
 - C:\Users\26386\Desktop\sharp_\config.py
 - C:\Users\26386\Desktop\sharp_\dataset.py
@@ -7,6 +8,7 @@
 - C:\Users\26386\Desktop\sharp_\model_lib.py
 - C:\Users\26386\Desktop\sharp_\plot_results.py
 - C:\Users\26386\Desktop\sharp_\run_all.py
+- C:\Users\26386\Desktop\sharp_\run_sharp.sh
 - C:\Users\26386\Desktop\sharp_\split_dataset.py
 - C:\Users\26386\Desktop\sharp_\train_sft.py
 - C:\Users\26386\Desktop\sharp_\train_slw.py
@@ -30,13 +32,76 @@ image_after_classification/
 
 ```
 
+## File: C:\Users\26386\Desktop\sharp_\clean_checkpoints.py
+
+- Extension: .py
+- Language: python
+- Size: 1813 bytes
+- Created: 2026-01-16 22:05:18
+- Modified: 2026-01-16 22:05:28
+
+### Code
+
+```python
+import torch
+import os
+import copy
+from transformers import AutoModel
+from config import Config
+from model_lib import SHARPViT
+
+
+def clean_checkpoint(mode):
+    print(f"\n--- Cleaning Checkpoint for {mode} ---")
+    Config.EXP_MODE = mode
+
+    # 1. 构造“瘦身”后的模型结构
+    conf = Config.get_current_model_config()
+    base_model = AutoModel.from_pretrained(conf['path'], local_files_only=True, trust_remote_code=True)
+    model = SHARPViT(base_model)  # 这里会执行硬剪枝，参数量变为 43M
+
+    # 2. 路径配置
+    save_dir = os.path.join(Config.BASE_SAVE_DIR, Config.MODEL_NAME, mode.lower())
+    ckpt_path = os.path.join(save_dir, f"{mode.lower()}_final.pth")
+
+    if not os.path.exists(ckpt_path):
+        print(f"[Skip] File not found: {ckpt_path}")
+        return
+
+    # 3. 加载旧的“大”权重
+    # strict=False 会自动忽略掉文件里存在但模型里没有的层（即那些被我们删掉的层）
+    print(f"Loading large checkpoint: {ckpt_path}")
+    state_dict = torch.load(ckpt_path, map_location="cpu")
+    model.load_state_dict(state_dict, strict=False)
+
+    # 4. 保存新的“小”权重
+    # 此时 model.state_dict() 里已经没有那些废弃层的 key 了
+    new_size_mb_est = os.path.getsize(ckpt_path) / 1024 / 1024
+    print(f"Original Size: ~{new_size_mb_est:.2f} MB")
+
+    print("Saving cleaned checkpoint...")
+    torch.save(model.state_dict(), ckpt_path)
+
+    final_size_mb = os.path.getsize(ckpt_path) / 1024 / 1024
+    print(f"New Size:      ~{final_size_mb:.2f} MB")
+    print(f"[Success] Cleaned {mode}!")
+
+
+if __name__ == "__main__":
+    # 只清理 SHARP 系列的模型
+    modes_to_clean = ["SHARP_LORA", "SHARP_ADALORA"]
+
+    for m in modes_to_clean:
+        clean_checkpoint(m)
+```
+
 ## File: C:\Users\26386\Desktop\sharp_\compare_models.py
 
 - Extension: .py
 - Language: python
-- Size: 6417 bytes
+- Size: 6295 bytes
 - Created: 2026-01-14 19:25:29
-- Modified: 2026-01-16 12:22:47
+- Modified: 2026-01-18 16:12:59
 
 ### Code
 
@@ -71,7 +136,10 @@ MODES = ["BASELINE", "LORA", "ADALORA", "SHARP_LORA", "SHARP_ADALORA", "FFN"]
 
 
 def calculate_flops_and_params(model, mode):
-    """精确计算 FLOPs 和 有效参数量 (环境隔离版)"""
+    """
+    精确计算 FLOPs 和 有效参数量
+    由于 model_lib 已经实现了硬剪枝(Hard Pruning)，这里直接统计存在参数即可。
+    """
     model.eval()
     device = next(model.parameters()).device
     dummy_input = torch.randn(1, 3, Config.IMG_SIZE, Config.IMG_SIZE).to(device)
@@ -84,29 +152,8 @@ def calculate_flops_and_params(model, mode):
         print(f"[Warning] FLOPs calculation failed for {mode}: {e}")
         gflops = 0.0
 
-    # 2. 计算参数量 (排除 SHARP 模式下跳过的层)
-    total_params = 0
-    skipped_layers = []
-
-    if "SHARP" in mode:
-        model_conf = Config.get_current_model_config()
-        skipped_layers = model_conf.get('sharp_target_layers', [])
-
-    for name, param in model.named_parameters():
-        is_skipped = False
-        if "SHARP" in mode:
-            # 检查参数名是否包含 blocks.X
-            parts = name.split('.')
-            for part in parts:
-                if part.isdigit():
-                    layer_idx = int(part)
-                    if f"blocks.{layer_idx}" in name or f"layers.{layer_idx}" in name:
-                        if layer_idx in skipped_layers:
-                            is_skipped = True
-                    break
-
-        if not is_skipped:
-            total_params += param.numel()
+    # 2. 计算参数量 (直接统计所有注册参数)
+    total_params = sum(p.numel() for p in model.parameters())
 
     return gflops, total_params / 1e6
 
@@ -155,7 +202,7 @@ def main():
     Config.DEVICE = f"cuda:{target_gpu_index}" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {Config.DEVICE}")
 
-    # 1. 确定保存路径 (修改为: outputs/model_name/)
+    # 1. 确定保存路径
     output_dir = os.path.join(Config.BASE_PLOT_DIR, Config.MODEL_NAME)
     os.makedirs(output_dir, exist_ok=True)
     print(f"Results will be saved to: {output_dir}")
@@ -164,6 +211,9 @@ def main():
 
     print(f"Loading Base: {Config.MODEL_NAME}")
     conf = Config.get_current_model_config()
+
+    # 每次循环都从原始模型开始，确保环境隔离
+    # 注意：这里的 base_model 仅用于给 SHARPViT 做种子
     base_model = AutoModel.from_pretrained(conf['path'], local_files_only=True, trust_remote_code=True)
 
     results = []
@@ -172,11 +222,15 @@ def main():
         print(f"\n--- Evaluating {mode} ---")
         Config.EXP_MODE = mode
 
+        # 创建模型 (如果模式是 SHARP，这里会自动执行硬剪枝)
         model = SHARPViT(copy.deepcopy(base_model))
-
-        # 修正路径读取逻辑
-        ckpt_path = os.path.join(Config.BASE_SAVE_DIR, Config.MODEL_NAME, mode.lower(), f"{mode.lower()}_final.pth")
-
+        save_dir = os.path.join(Config.BASE_SAVE_DIR, Config.MODEL_NAME, mode.lower())
+        # 读取权重
+        ckpt_path = os.path.join(save_dir, f"{mode.lower()}_best.pth")
+        if not os.path.exists(ckpt_path):
+            # 找不到 best 就找 final
+            print(f"[Info] {mode}_best.pth not found, trying final...")
+            ckpt_path = os.path.join(save_dir, f"{mode.lower()}_final.pth")
         if os.path.exists(ckpt_path):
             print(f"Loading weights from {ckpt_path}")
             state_dict = torch.load(ckpt_path, map_location="cpu")
@@ -187,14 +241,19 @@ def main():
         model.to(Config.DEVICE)
         model.eval()
 
-        # --- 计算 FLOPs (隔离环境) ---
         print("  -> Calculating FLOPs & Params...")
-        model_profiling = copy.deepcopy(model)
-        gflops, params = calculate_flops_and_params(model_profiling, mode)
-        del model_profiling
-        if torch.cuda.is_available(): torch.cuda.empty_cache()
 
-        # --- 推理 ---
+        # 1. 深拷贝一个临时模型用于 profiling
+        model_profiling = copy.deepcopy(model)
+
+        # 2. 计算
+        gflops, params = calculate_flops_and_params(model_profiling, mode)
+
+        # 3. 立即销毁副本并清理显存
+        del model_profiling
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         print("  -> Running Inference...")
         y_true, y_pred = [], []
         with torch.no_grad():
@@ -216,7 +275,7 @@ def main():
             "GFLOPs": gflops,
             "Params (M)": params
         })
-        print(f"  -> Acc: {acc:.4f}, GFLOPs: {gflops:.2f}")
+        print(f"  -> Acc: {acc:.4f}, Params: {params:.2f} M")
 
     # 保存 Excel
     df = pd.DataFrame(results)
@@ -237,9 +296,9 @@ if __name__ == "__main__":
 
 - Extension: .py
 - Language: python
-- Size: 2885 bytes
+- Size: 2995 bytes
 - Created: 2026-01-12 19:24:14
-- Modified: 2026-01-16 16:47:02
+- Modified: 2026-01-20 15:40:14
 
 ### Code
 
@@ -250,8 +309,8 @@ import os
 class Config:
     # --- 基础路径配置 ---
     # 修改为你的实际数据路径
-    TRAIN_DIR = "/hotdata_volatile/zhaotong26s/image_after_classification/train"
-    TEST_DIR = "/hotdata_volatile/zhaotong26s/image_after_classification/test"
+    TRAIN_DIR = "/HOME/paratera_xy/pxy1154/HDD_POOL/zhaotong/sharp_/image_after_classification/train"
+    TEST_DIR = "/HOME/paratera_xy/pxy1154/HDD_POOL/zhaotong/sharp_/image_after_classification/test"
 
     # 基础输出目录
     BASE_SAVE_DIR = "./checkpoints"
@@ -311,28 +370,29 @@ class Config:
     # --- 通用参数 ---
     NUM_CLASSES = 4
     IMG_SIZE = 224
-    DEVICE = "cuda:2"  # 逻辑 ID，实际物理 ID 由外部 CUDA_VISIBLE_DEVICES 控制
+    DEVICE = "cuda:0"  # 逻辑 ID，实际物理 ID 由外部 CUDA_VISIBLE_DEVICES 控制
 
     # --- PEFT 配置 ---
-    LORA_RANK = 32
-    LORA_ALPHA = 64
-    LORA_DROPOUT = 0.1
+    LORA_RANK = 64
+    LORA_ALPHA = 128
+    LORA_DROPOUT = 0.05
 
     # AdaLoRA 特有
-    ADALORA_INIT_RANK = 32
-    ADALORA_TARGET_RANK = 8
+    ADALORA_INIT_RANK = 96
+    ADALORA_TARGET_RANK = 48
     ADALORA_BETA1 = 0.85
     ADALORA_BETA2 = 0.85
-    ADALORA_T_INIT = 100  # 预热步数
-    ADALORA_T_FINAL = 800  # 结束剪枝步数
-    ADALORA_DT = 10  # 剪枝频率
+    ADALORA_T_INIT = 1000  # 预热步数
+    ADALORA_T_FINAL = 3000  # 结束剪枝步数
+    ADALORA_DT = 50  # 剪枝频率
+    ADALORA_ORTH_REG_WEIGHT = 0.15  # 正交正则化权重
 
     # --- 训练超参数 ---
-    SLW_EPOCHS = 30  # SHARP 专用第一阶段
-    SFT_EPOCHS = 60  # 全局微调
+    SLW_EPOCHS = 100  # SHARP 专用第一阶段
+    SFT_EPOCHS = 100  # 全局微调
     BATCH_SIZE = 128
 
-    LR_SLW = 1e-3
+    LR_SLW = 2e-3
     LR_SFT = 2e-4  # 基础微调学习率
 ```
 
@@ -509,9 +569,9 @@ if __name__ == "__main__":
 
 - Extension: .py
 - Language: python
-- Size: 6936 bytes
+- Size: 9049 bytes
 - Created: 2026-01-12 19:24:50
-- Modified: 2026-01-16 11:01:43
+- Modified: 2026-01-18 15:50:59
 
 ### Code
 
@@ -528,11 +588,12 @@ class AdaLoRALayer(nn.Module):
     维护奇异值的敏感度并进行动态 Rank 分配
     """
 
-    def __init__(self, in_features, out_features, rank=Config.ADALORA_INIT_RANK):
+    def __init__(self, in_features, out_features, rank=Config.ADALORA_INIT_RANK, use_act=False):
         super().__init__()
         self.rank = rank
         self.in_features = in_features
         self.out_features = out_features
+        self.use_act = use_act  # <--- 新增
 
         # SVD Components
         # P: [In, Rank], Q: [Rank, Out], Lambda: [Rank]
@@ -546,6 +607,9 @@ class AdaLoRALayer(nn.Module):
         self.register_buffer('sensitivity', torch.zeros(rank))
         self.register_buffer('mask', torch.ones(rank))  # 1 表示保留，0 表示剪枝
 
+        if self.use_act:
+            self.act = nn.GELU()
+
     def forward(self, x):
         # x: [..., In]
         # masked_lambda = Lambda * Mask
@@ -555,9 +619,27 @@ class AdaLoRALayer(nn.Module):
         # 优化计算顺序: x @ P -> * Lambda -> @ Q
         x_mapped = x @ self.lora_P
         x_scaled = x_mapped * effective_lambda.view(1, 1, -1)  # Broadcasting
+        if self.use_act:
+            x_scaled = self.act(x_scaled)
         delta = x_scaled @ self.lora_Q
 
         return delta * self.scaling
+
+    def get_ortho_loss(self):
+        # 目标: ||P^T P - I|| + ||Q Q^T - I||
+        # P: [In, Rank], Q: [Rank, Out]
+
+        # 1. 计算 P 的正交误差
+        p_prod = torch.mm(self.lora_P.t(), self.lora_P)
+        p_eye = torch.eye(self.rank, device=p_prod.device)
+        p_loss = torch.norm(p_prod - p_eye, p='fro')
+
+        # 2. 计算 Q 的正交误差
+        q_prod = torch.mm(self.lora_Q, self.lora_Q.t())
+        q_eye = torch.eye(self.rank, device=q_prod.device)
+        q_loss = torch.norm(q_prod - q_eye, p='fro')
+
+        return 0.5 * (p_loss + q_loss)
 
     def update_sensitivity(self):
         """计算当前 step 的敏感度 (Magnitude * Gradient)"""
@@ -573,14 +655,21 @@ class AdaLoRALayer(nn.Module):
 class LoRALayer(nn.Module):
     """标准 LoRA 实现: W = A * B"""
 
-    def __init__(self, in_features, out_features, rank=Config.LORA_RANK):
+    def __init__(self, in_features, out_features, rank=Config.LORA_RANK,use_act=False):
         super().__init__()
         self.lora_A = nn.Parameter(torch.randn(in_features, rank) * 0.01)
         self.lora_B = nn.Parameter(torch.zeros(rank, out_features))
         self.scaling = Config.LORA_ALPHA / rank
 
+        self.use_act = use_act  # <--- 新增
+        if self.use_act:
+            self.act = nn.GELU()
+
     def forward(self, x):
-        return (x @ self.lora_A @ self.lora_B) * self.scaling
+        if self.use_act:
+            return (self.act(x @ self.lora_A) @ self.lora_B) * self.scaling
+        else:
+            return (x @ self.lora_A @ self.lora_B) * self.scaling
 
 
 class SHARPViT(nn.Module):
@@ -632,6 +721,8 @@ class SHARPViT(nn.Module):
             blocks = self.internal.layers
         else:
             blocks = list(self.internal.children())[0]
+
+        # 保存引用以便后续操作
         self.blocks = blocks
 
         # 逻辑分支
@@ -639,19 +730,35 @@ class SHARPViT(nn.Module):
             # SHARP 模式：跳过某些层，用 Adapter 替代
             # Adapter 插入在 target_layers 的位置
             for i in self.target_layers:
+                layer_id = str(i)
+
+                # --- [新增的关键修改: 硬剪枝] ---
+                # 将原本的 Transformer Block 替换为恒等映射(空壳)
+                # 这样既释放了显存，保存模型时也不会保存该层的参数
+                self.blocks[i] = nn.Identity()
+                # -------------------------------
+
                 if "ADALORA" in mode:
-                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[layer_id] = AdaLoRALayer(self.embed_dim, self.embed_dim, use_act=True)
                 else:
-                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[layer_id] = LoRALayer(self.embed_dim, self.embed_dim, use_act=True)
 
         elif mode in ["LORA", "ADALORA"]:
-            # 标准 PEFT 模式：所有层都保留，Adapter 并联在 ATTN/MLP 旁 (这里简化为 Block 旁路)
-            # 为了通用性，我们在每一层 Block 后并联一个 Adapter
+            # 标准 PEFT 模式：所有层都保留，Adapter 并联
             for i in range(len(self.blocks)):
                 if mode == "ADALORA":
-                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim,use_act=False)
                 else:
-                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim,use_act=False)
+
+    def get_adalora_ortho_loss(self):
+        total_ortho_loss = 0.0
+        count = 0
+        for name, module in self.adapters.items():
+            if isinstance(module, AdaLoRALayer):
+                total_ortho_loss += module.get_ortho_loss()
+                count += 1
+        return total_ortho_loss
 
     def forward(self, x):
         # Embedding
@@ -662,13 +769,23 @@ class SHARPViT(nn.Module):
 
         self.intermediate_outputs = {}  # 清空 Cache
 
-        for i, block in enumerate(self.blocks):
+        # 重新获取 blocks 引用，确保使用的是被修改后的列表
+        if hasattr(self.internal, 'blocks'):
+            blocks = self.internal.blocks
+        elif hasattr(self.internal, 'layers'):
+            blocks = self.internal.layers
+        else:
+            blocks = list(self.internal.children())[0]
+
+        for i, block in enumerate(blocks):
             layer_id = str(i)
 
             # --- 分支逻辑 ---
             if "SHARP" in Config.EXP_MODE:
                 if i in self.target_layers:
-                    # SHARP: 跳过 Block，只跑 Adapter
+                    # SHARP: Block 已经被替换为 Identity，所以 block(x) 等于 x (无操作)
+                    # 我们直接计算 Adapter
+
                     adapter_out = self.adapters[layer_id](x)
                     x = x + adapter_out  # Residual
                     self.intermediate_outputs[i] = x  # 记录用于 SLW
@@ -779,9 +896,9 @@ def save_double_axes_plot(loss_history, acc_history, title, filename, save_dir="
 
 - Extension: .py
 - Language: python
-- Size: 2409 bytes
+- Size: 2407 bytes
 - Created: 2026-01-16 16:20:35
-- Modified: 2026-01-16 18:10:13
+- Modified: 2026-01-17 16:44:13
 
 ### Code
 
@@ -796,7 +913,7 @@ from main import main
 # 定义你想要运行的所有模式
 # 注意：顺序可以根据需要调整，建议先跑简单的，再跑复杂的
 MODES_TO_RUN = [
-    # "BASELINE",
+    "BASELINE",
     "LORA",
     "ADALORA",
     "SHARP_LORA",
@@ -870,6 +987,35 @@ if __name__ == "__main__":
     run_pipeline()
 ```
 
+## File: C:\Users\26386\Desktop\sharp_\run_sharp.sh
+
+- Extension: .sh
+- Language: bash
+- Size: 354 bytes
+- Created: 2026-01-20 15:25:23
+- Modified: 2026-01-20 16:11:18
+
+### Code
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=sharp_train
+#SBATCH -p ai
+#SBATCH -N 1
+#SBATCH -G 1
+#SBATCH --cpus-per-task=12
+
+## 1. 加载 Conda 环境
+source /HOME/paratera_xy/pxy1154/miniconda3/etc/profile.d/conda.sh
+conda activate sharp
+
+## 2. 切换到项目目录
+cd /HOME/paratera_xy/pxy1154/HDD_POOL/zhaotong/sharp_/
+
+## 3. 运行 Python 程序
+python run_all.py
+```
+
 ## File: C:\Users\26386\Desktop\sharp_\split_dataset.py
 
 - Extension: .py
@@ -928,14 +1074,15 @@ if __name__ == "__main__":
 
 - Extension: .py
 - Language: python
-- Size: 3913 bytes
+- Size: 5871 bytes
 - Created: 2026-01-12 19:25:32
-- Modified: 2026-01-16 17:16:26
+- Modified: 2026-01-18 21:43:05
 
 ### Code
 
 ```python
 import torch
+import os
 import numpy as np
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from tqdm import tqdm
@@ -957,6 +1104,7 @@ def update_adalora_ranks(model, global_step):
     all_sensitivity = []
     layers = []
     for module in model.modules():
+        # 注意：需要确保 model_lib.py 里的 AdaLoRALayer 定义了 sensitivity 和 mask
         if hasattr(module, 'sensitivity') and hasattr(module, 'mask'):
             module.update_sensitivity()
             all_sensitivity.append(module.sensitivity)
@@ -969,6 +1117,7 @@ def update_adalora_ranks(model, global_step):
     t0 = Config.ADALORA_T_INIT
     tf = Config.ADALORA_T_FINAL
 
+    # 计算当前的 budget (剩余参数比例)
     current_budget_ratio = 1.0 - (1.0 - Config.ADALORA_TARGET_RANK / Config.ADALORA_INIT_RANK) * \
                            ((t - t0) / (tf - t0))
 
@@ -997,22 +1146,30 @@ def run_sft(model, loader):
         params = list(model.classifier_head.parameters())
     else:
         # LoRA / SHARP / AdaLoRA
+        # 确保这里包含 adapters 和 head 的参数
         params = list(model.adapters.parameters()) + list(model.classifier_head.parameters())
 
-    optimizer = torch.optim.AdamW(params, lr=Config.LR_SFT)
+    # --- [优化器设置] ---
+    decay = 1e-4 if Config.EXP_MODE == "FFN" else 0.0
+    optimizer = torch.optim.AdamW(params, lr=Config.LR_SFT, weight_decay=decay)
 
-    # mode='min': 当监测指标(loss)不再下降时触发
-    # factor=0.5: 每次触发将学习率减半
-    # patience=2: 容忍 2 个 epoch 不下降，第 3 个 epoch 还不降就降学习率
-    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.9, patience=1, min_lr=1e-6)
+    # 学习率调度器
+    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.6, patience=1, min_lr=1e-7)
 
     criterion = torch.nn.CrossEntropyLoss()
 
     loss_hist, acc_hist = [], []
     global_step = 0
 
+    # 获取正则化权重，如果 config 里没写，默认为 0.1
+    orth_reg_weight = getattr(Config, 'ADALORA_ORTH_REG_WEIGHT', 0.1)
+
+    # --- [新增] 初始化最佳精度记录 ---
+    best_acc = 0.0
+    save_dir = Config.get_save_path()
+
     for epoch in range(Config.SFT_EPOCHS):
-        pbar = tqdm(loader, desc=f"Epoch {epoch + 1}")
+        pbar = tqdm(loader, desc=f"Epoch {epoch + 1}/{Config.SFT_EPOCHS}")
         total_loss, correct, total = 0, 0, 0
 
         for imgs, labels in pbar:
@@ -1023,10 +1180,23 @@ def run_sft(model, loader):
             outputs = model(imgs)
             if isinstance(outputs, dict): outputs = outputs['logits']
 
-            loss = criterion(outputs, labels)
+            # 1. 基础分类 Loss
+            cls_loss = criterion(outputs, labels)
+
+            # 2. AdaLoRA 正交正则化 Loss
+            ortho_loss = 0.0
+            if "ADALORA" in Config.EXP_MODE:
+                if hasattr(model, 'get_adalora_ortho_loss'):
+                    ortho_loss = model.get_adalora_ortho_loss() * orth_reg_weight
+                else:
+                    ortho_loss = 0.0
+
+            # 总 Loss
+            loss = cls_loss + ortho_loss
+
             loss.backward()
 
-            # --- AdaLoRA Hook ---
+            # --- AdaLoRA Hook: 更新 Mask ---
             update_adalora_ranks(model, global_step)
 
             optimizer.step()
@@ -1037,8 +1207,14 @@ def run_sft(model, loader):
             correct += preds.eq(labels).sum().item()
 
             current_lr = optimizer.param_groups[0]['lr']
+
+            # 格式化显示
+            loss_val = cls_loss.item()
+            ort_val = ortho_loss.item() if isinstance(ortho_loss, torch.Tensor) else ortho_loss
+
             pbar.set_postfix(
-                loss=f"{loss.item():.4f}",
+                cls=f"{loss_val:.3f}",
+                ort=f"{ort_val:.3f}",
                 acc=f"{100. * correct / total:.2f}%",
                 lr=f"{current_lr:.2e}"
             )
@@ -1052,7 +1228,22 @@ def run_sft(model, loader):
         loss_hist.append(epoch_avg_loss)
         acc_hist.append(epoch_acc)
 
-    # 保存
+        # 如果当前 Epoch 的测试精度超过了历史最佳，保存为 _best.pth
+        if epoch_acc > best_acc:
+            best_acc = epoch_acc
+            best_ckpt_path = os.path.join(save_dir, f"{Config.EXP_MODE.lower()}_best.pth")
+            torch.save(model.state_dict(), best_ckpt_path)
+            # 在控制台打印高亮提示
+            print(f"  ★ [Epoch {epoch+1}] New Best Accuracy: {best_acc:.2f}%! Saved to {best_ckpt_path}")
+
+    # --- Save Final Model ---
+    # 训练结束，保存最终状态 (用于分析过拟合)
+    final_ckpt_path = os.path.join(save_dir, f"{Config.EXP_MODE.lower()}_final.pth")
+    torch.save(model.state_dict(), final_ckpt_path)
+    print(f"--- Training Finished. Final Accuracy: {acc_hist[-1]:.2f}% (Best: {best_acc:.2f}%) ---")
+    print(f"Final model saved to {final_ckpt_path}")
+
+    # 保存结果图表
     save_double_axes_plot(loss_hist, acc_hist, "SFT Training", "sft_metrics", Config.get_plot_path())
 ```
 

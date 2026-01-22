@@ -4,8 +4,8 @@ import os
 class Config:
     # --- 基础路径配置 ---
     # 修改为你的实际数据路径
-    TRAIN_DIR = "/hotdata_volatile/zhaotong26s/image_after_classification/train"
-    TEST_DIR = "/hotdata_volatile/zhaotong26s/image_after_classification/test"
+    TRAIN_DIR = "/HOME/paratera_xy/pxy1154/HDD_POOL/zhaotong/sharp_/image_after_classification/train"
+    TEST_DIR = "/HOME/paratera_xy/pxy1154/HDD_POOL/zhaotong/sharp_/image_after_classification/test"
 
     # 基础输出目录
     BASE_SAVE_DIR = "./checkpoints"
@@ -65,26 +65,27 @@ class Config:
     # --- 通用参数 ---
     NUM_CLASSES = 4
     IMG_SIZE = 224
-    DEVICE = "cuda:2"  # 逻辑 ID，实际物理 ID 由外部 CUDA_VISIBLE_DEVICES 控制
+    DEVICE = "cuda:0"  # 逻辑 ID，实际物理 ID 由外部 CUDA_VISIBLE_DEVICES 控制
 
     # --- PEFT 配置 ---
-    LORA_RANK = 32
-    LORA_ALPHA = 64
-    LORA_DROPOUT = 0.1
+    LORA_RANK = 64
+    LORA_ALPHA = 128
+    LORA_DROPOUT = 0.05
 
     # AdaLoRA 特有
-    ADALORA_INIT_RANK = 32
-    ADALORA_TARGET_RANK = 8
+    ADALORA_INIT_RANK = 96
+    ADALORA_TARGET_RANK = 48
     ADALORA_BETA1 = 0.85
     ADALORA_BETA2 = 0.85
-    ADALORA_T_INIT = 100  # 预热步数
-    ADALORA_T_FINAL = 800  # 结束剪枝步数
-    ADALORA_DT = 10  # 剪枝频率
+    ADALORA_T_INIT = 1000  # 预热步数
+    ADALORA_T_FINAL = 3000  # 结束剪枝步数
+    ADALORA_DT = 50  # 剪枝频率
+    ADALORA_ORTH_REG_WEIGHT = 0.15  # 正交正则化权重
 
     # --- 训练超参数 ---
-    SLW_EPOCHS = 30  # SHARP 专用第一阶段
-    SFT_EPOCHS = 60  # 全局微调
+    SLW_EPOCHS = 100  # SHARP 专用第一阶段
+    SFT_EPOCHS = 100  # 全局微调
     BATCH_SIZE = 128
 
-    LR_SLW = 1e-3
+    LR_SLW = 2e-3
     LR_SFT = 2e-4  # 基础微调学习率

@@ -10,11 +10,12 @@ class AdaLoRALayer(nn.Module):
     维护奇异值的敏感度并进行动态 Rank 分配
     """
 
-    def __init__(self, in_features, out_features, rank=Config.ADALORA_INIT_RANK):
+    def __init__(self, in_features, out_features, rank=Config.ADALORA_INIT_RANK, use_act=False):
         super().__init__()
         self.rank = rank
         self.in_features = in_features
         self.out_features = out_features
+        self.use_act = use_act  # <--- 新增
 
         # SVD Components
         # P: [In, Rank], Q: [Rank, Out], Lambda: [Rank]
@@ -28,6 +29,9 @@ class AdaLoRALayer(nn.Module):
         self.register_buffer('sensitivity', torch.zeros(rank))
         self.register_buffer('mask', torch.ones(rank))  # 1 表示保留，0 表示剪枝
 
+        if self.use_act:
+            self.act = nn.GELU()
+
     def forward(self, x):
         # x: [..., In]
         # masked_lambda = Lambda * Mask
@@ -37,9 +41,27 @@ class AdaLoRALayer(nn.Module):
         # 优化计算顺序: x @ P -> * Lambda -> @ Q
         x_mapped = x @ self.lora_P
         x_scaled = x_mapped * effective_lambda.view(1, 1, -1)  # Broadcasting
+        if self.use_act:
+            x_scaled = self.act(x_scaled)
         delta = x_scaled @ self.lora_Q
 
         return delta * self.scaling
+
+    def get_ortho_loss(self):
+        # 目标: ||P^T P - I|| + ||Q Q^T - I||
+        # P: [In, Rank], Q: [Rank, Out]
+
+        # 1. 计算 P 的正交误差
+        p_prod = torch.mm(self.lora_P.t(), self.lora_P)
+        p_eye = torch.eye(self.rank, device=p_prod.device)
+        p_loss = torch.norm(p_prod - p_eye, p='fro')
+
+        # 2. 计算 Q 的正交误差
+        q_prod = torch.mm(self.lora_Q, self.lora_Q.t())
+        q_eye = torch.eye(self.rank, device=q_prod.device)
+        q_loss = torch.norm(q_prod - q_eye, p='fro')
+
+        return 0.5 * (p_loss + q_loss)
 
     def update_sensitivity(self):
         """计算当前 step 的敏感度 (Magnitude * Gradient)"""
@@ -55,14 +77,21 @@ class AdaLoRALayer(nn.Module):
 class LoRALayer(nn.Module):
     """标准 LoRA 实现: W = A * B"""
 
-    def __init__(self, in_features, out_features, rank=Config.LORA_RANK):
+    def __init__(self, in_features, out_features, rank=Config.LORA_RANK,use_act=False):
         super().__init__()
         self.lora_A = nn.Parameter(torch.randn(in_features, rank) * 0.01)
         self.lora_B = nn.Parameter(torch.zeros(rank, out_features))
         self.scaling = Config.LORA_ALPHA / rank
 
+        self.use_act = use_act  # <--- 新增
+        if self.use_act:
+            self.act = nn.GELU()
+
     def forward(self, x):
-        return (x @ self.lora_A @ self.lora_B) * self.scaling
+        if self.use_act:
+            return (self.act(x @ self.lora_A) @ self.lora_B) * self.scaling
+        else:
+            return (x @ self.lora_A @ self.lora_B) * self.scaling
 
 
 class SHARPViT(nn.Module):
@@ -114,6 +143,8 @@ class SHARPViT(nn.Module):
             blocks = self.internal.layers
         else:
             blocks = list(self.internal.children())[0]
+
+        # 保存引用以便后续操作
         self.blocks = blocks
 
         # 逻辑分支
@@ -121,19 +152,31 @@ class SHARPViT(nn.Module):
             # SHARP 模式：跳过某些层，用 Adapter 替代
             # Adapter 插入在 target_layers 的位置
             for i in self.target_layers:
+                layer_id = str(i)
+
+                self.blocks[i] = nn.Identity()
+
                 if "ADALORA" in mode:
-                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[layer_id] = AdaLoRALayer(self.embed_dim, self.embed_dim, use_act=True)
                 else:
-                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[layer_id] = LoRALayer(self.embed_dim, self.embed_dim, use_act=True)
 
         elif mode in ["LORA", "ADALORA"]:
-            # 标准 PEFT 模式：所有层都保留，Adapter 并联在 ATTN/MLP 旁 (这里简化为 Block 旁路)
-            # 为了通用性，我们在每一层 Block 后并联一个 Adapter
+            # 标准 PEFT 模式：所有层都保留，Adapter 并联
             for i in range(len(self.blocks)):
                 if mode == "ADALORA":
-                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[str(i)] = AdaLoRALayer(self.embed_dim, self.embed_dim,use_act=False)
                 else:
-                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim)
+                    self.adapters[str(i)] = LoRALayer(self.embed_dim, self.embed_dim,use_act=False)
+
+    def get_adalora_ortho_loss(self):
+        total_ortho_loss = 0.0
+        count = 0
+        for name, module in self.adapters.items():
+            if isinstance(module, AdaLoRALayer):
+                total_ortho_loss += module.get_ortho_loss()
+                count += 1
+        return total_ortho_loss
 
     def forward(self, x):
         # Embedding
@@ -144,13 +187,23 @@ class SHARPViT(nn.Module):
 
         self.intermediate_outputs = {}  # 清空 Cache
 
-        for i, block in enumerate(self.blocks):
+        # 重新获取 blocks 引用，确保使用的是被修改后的列表
+        if hasattr(self.internal, 'blocks'):
+            blocks = self.internal.blocks
+        elif hasattr(self.internal, 'layers'):
+            blocks = self.internal.layers
+        else:
+            blocks = list(self.internal.children())[0]
+
+        for i, block in enumerate(blocks):
             layer_id = str(i)
 
             # --- 分支逻辑 ---
             if "SHARP" in Config.EXP_MODE:
                 if i in self.target_layers:
-                    # SHARP: 跳过 Block，只跑 Adapter
+                    # SHARP: Block 已经被替换为 Identity，所以 block(x) 等于 x (无操作)
+                    # 我们直接计算 Adapter
+
                     adapter_out = self.adapters[layer_id](x)
                     x = x + adapter_out  # Residual
                     self.intermediate_outputs[i] = x  # 记录用于 SLW
